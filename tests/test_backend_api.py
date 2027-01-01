@@ -1,8 +1,8 @@
 """Comprehensive tests for the FastAPI chess training statistics backend."""
 
-from datetime import date, timedelta
 import json
 import sqlite3
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
@@ -19,16 +19,14 @@ def isolated_env(tmp_path, monkeypatch):
 
     monkeypatch.setattr(backend_app, "DATABASE_PATH", str(db_path))
     monkeypatch.setattr(backend_app, "GAME_ANALYSIS_DIR", analysis_dir)
+    monkeypatch.setattr(backend_app, "_DATASET_METADATA_CACHE", {})
 
-    backend_app.init_database()
-    backend_app.upgrade_database()
-
-    client = TestClient(backend_app.app)
-    return {
-        "client": client,
-        "db_path": db_path,
-        "analysis_dir": analysis_dir,
-    }
+    with TestClient(backend_app.app) as client:
+        yield {
+            "client": client,
+            "db_path": db_path,
+            "analysis_dir": analysis_dir,
+        }
 
 
 def _sample_position(error_type="Blunder", player_color="white"):
@@ -183,7 +181,7 @@ def test_record_attempt_mastery_first_try_streak_and_categories(isolated_env):
     assert cat["player_color"]["black"] == {"total": 2, "correct": 2, "attempts": 3}
 
     # Verify daily_stats updates
-    today_iso = date.today().isoformat()
+    today_iso = datetime.now(UTC).date().isoformat()
     assert today_iso in stats["daily_stats"]
     assert stats["daily_stats"][today_iso] == {
         "problems": 3,
@@ -192,11 +190,27 @@ def test_record_attempt_mastery_first_try_streak_and_categories(isolated_env):
     }
 
 
+def test_record_attempt_unknown_user_returns_404(isolated_env):
+    client = isolated_env["client"]
+
+    resp = client.post(
+        "/api/record-attempt?user_id=nonexistent_user",
+        json={
+            "problem_id": "prob_missing_user",
+            "position": _sample_position("Blunder", "white"),
+            "is_correct": True,
+            "attempt_number": 1,
+        },
+    )
+    assert resp.status_code == 404
+    assert resp.json()["detail"] == "User stats not found"
+
+
 def test_spaced_repetition_queue_ranking_counts_and_limit(isolated_env):
     client = isolated_env["client"]
     db_path = isolated_env["db_path"]
 
-    today = date.today()
+    today = datetime.now(UTC).date()
     overdue_far = (today - timedelta(days=20)).isoformat()
     overdue_near = (today - timedelta(days=2)).isoformat()
     due_today = today.isoformat()
@@ -297,6 +311,49 @@ def test_sessions_create_and_list_snake_case(isolated_env):
     assert sessions[0]["correct_answers"] == 6
     assert sessions[0]["completed_problems"] == 5
     assert sessions[0]["problems"] == [{"problem_id": "prob_2", "solved": False}]
+
+
+def test_sessions_upsert_does_not_duplicate_rows(isolated_env):
+    client = isolated_env["client"]
+    db_path = isolated_env["db_path"]
+
+    initial = {
+        "session_id": "sess_upsert_1",
+        "start_time": "2026-03-01T10:00:00Z",
+        "end_time": None,
+        "total_attempts": 2,
+        "correct_answers": 1,
+        "completed_problems": 1,
+        "problems": [{"problem_id": "p1"}],
+    }
+    updated = {
+        "session_id": "sess_upsert_1",
+        "start_time": "2026-03-01T10:00:00Z",
+        "end_time": "2026-03-01T10:30:00Z",
+        "total_attempts": 6,
+        "correct_answers": 5,
+        "completed_problems": 4,
+        "problems": [{"problem_id": "p1"}, {"problem_id": "p2"}],
+    }
+
+    assert client.post("/api/sessions", json=initial).status_code == 200
+    assert client.post("/api/sessions", json=updated).status_code == 200
+
+    sessions = client.get("/api/sessions").json()
+    assert len(sessions) == 1
+    assert sessions[0]["end_time"] == "2026-03-01T10:30:00Z"
+    assert sessions[0]["total_attempts"] == 6
+    assert sessions[0]["correct_answers"] == 5
+    assert sessions[0]["completed_problems"] == 4
+    assert len(sessions[0]["problems"]) == 2
+
+    conn = sqlite3.connect(str(db_path))
+    count = conn.execute(
+        "SELECT COUNT(*) FROM training_sessions WHERE session_id = ?",
+        ("sess_upsert_1",),
+    ).fetchone()[0]
+    conn.close()
+    assert count == 1
 
 
 def test_export_reset_import_round_trip(isolated_env):
@@ -445,3 +502,84 @@ def test_datasets_listing_fetching_and_security(isolated_env):
     for bad_id in ("../secret", "..%2Fsecret", "foo/bar", "foo%2Fbar", "bad.id"):
         resp = client.get(f"/api/datasets/{bad_id}")
         assert resp.status_code in (400, 404), f"Unexpected status {resp.status_code} for {bad_id}"
+
+
+def test_datasets_metadata_cache_avoids_reparsing(isolated_env, monkeypatch):
+    client = isolated_env["client"]
+    analysis_dir = isolated_env["analysis_dir"]
+
+    data = [{"fen_before": "start", "error_type": "Blunder"}]
+    dataset_file = analysis_dir / "cached_blitz_analysis.json"
+    dataset_file.write_text(json.dumps(data), encoding="utf-8")
+
+    parse_calls = 0
+    real_json_load = json.load
+
+    def counting_json_load(*args, **kwargs):
+        nonlocal parse_calls
+        parse_calls += 1
+        return real_json_load(*args, **kwargs)
+
+    monkeypatch.setattr(backend_app.json, "load", counting_json_load)
+
+    first = client.get("/api/datasets")
+    second = client.get("/api/datasets")
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert first.json() == second.json()
+    assert parse_calls == 1
+
+    # Modifying the file invalidates the (path, mtime_ns, size) cache key
+    updated_data = [*data, {"fen_before": "next", "error_type": "Mistake"}]
+    dataset_file.write_text(json.dumps(updated_data), encoding="utf-8")
+
+    third = client.get("/api/datasets")
+    assert third.status_code == 200
+    assert third.json()["datasets"][0]["position_count"] == 2
+    assert parse_calls == 2
+
+
+def test_database_content_returns_all_five_tables(isolated_env):
+    client = isolated_env["client"]
+
+    client.post(
+        "/api/record-attempt",
+        json={
+            "problem_id": "db_prob_1",
+            "position": _sample_position("Blunder", "white"),
+            "is_correct": True,
+            "attempt_number": 1,
+        },
+    )
+    client.post(
+        "/api/sessions",
+        json={
+            "session_id": "db_sess_1",
+            "start_time": "2026-04-01T08:00:00Z",
+            "end_time": "2026-04-01T08:10:00Z",
+            "total_attempts": 1,
+            "correct_answers": 1,
+            "completed_problems": 1,
+            "problems": [{"problem_id": "db_prob_1"}],
+        },
+    )
+
+    resp = client.get("/api/database/content")
+    assert resp.status_code == 200
+    body = resp.json()
+
+    expected_tables = {
+        "training_stats",
+        "problem_stats",
+        "category_stats",
+        "daily_stats",
+        "training_sessions",
+    }
+    assert set(body.keys()) == expected_tables
+    for table in expected_tables:
+        assert isinstance(body[table], list)
+        assert len(body[table]) >= 1
+        assert all(isinstance(row, dict) for row in body[table])
+    assert body["problem_stats"][0]["problem_id"] == "db_prob_1"
+    assert body["training_sessions"][0]["session_id"] == "db_sess_1"
