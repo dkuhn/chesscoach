@@ -31,11 +31,15 @@ STOCKFISH_PATH = os.getenv("STOCKFISH_PATH", "/opt/homebrew/bin/stockfish")
 # Output directory for the analysis results.
 OUTPUT_DIR = "game_analysis"
 
-# Cache directory for storing analyzed games
+# Cache directory and version for storing analyzed games
 CACHE_DIR = "game_cache"
+CACHE_VERSION = "v2"
 
 # Engine analysis time per move in seconds. Higher values lead to better analysis but take longer.
-ENGINE_TIME_LIMIT = 0.1
+ENGINE_TIME_LIMIT = float(os.getenv("ENGINE_TIME_LIMIT", "0.1"))
+
+# Optional fixed search depth (if > 0, overrides/augments time limit)
+ANALYSIS_DEPTH = int(os.getenv("ANALYSIS_DEPTH", "0"))
 
 # Number of parallel workers for game analysis (default: number of CPU cores)
 MAX_WORKERS = min(multiprocessing.cpu_count(), 8)  # Cap at 8 to avoid overwhelming the system
@@ -45,6 +49,12 @@ MAX_WORKERS = min(multiprocessing.cpu_count(), 8)  # Cap at 8 to avoid overwhelm
 BLUNDER_THRESHOLD_CP = 200
 # A drop of 100-199 centipawns (1 to just under 2 pawns).
 MISTAKE_THRESHOLD_CP = 100
+
+# Skip flagging positions where |eval_before_move_cp| exceeds this threshold (already-decided games)
+MAX_EVAL_FOR_TRAINING_CP = int(os.getenv("MAX_EVAL_FOR_TRAINING_CP", "500"))
+
+# Centipawn tolerance from the #1 MultiPV move for a candidate move to count as acceptable
+ACCEPTABLE_MOVE_TOLERANCE_CP = 30
 
 
 def fetch_chesscom_archives(username):
@@ -169,7 +179,7 @@ def get_game_hash(pgn_string):
 
 def get_cache_filename(game_hash, username, game_type):
     """
-    Generate cache filename for a specific game analysis.
+    Generate versioned cache filename for a specific game analysis.
     
     Args:
         game_hash (str): Hash of the game.
@@ -179,7 +189,7 @@ def get_cache_filename(game_hash, username, game_type):
     Returns:
         str: Full path to cache file.
     """
-    cache_filename = f"{username}_{game_type}_{game_hash}.json"
+    cache_filename = f"{CACHE_VERSION}_{username}_{game_type}_{game_hash}.json"
     return os.path.join(CACHE_DIR, cache_filename)
 
 
@@ -234,29 +244,66 @@ def save_analysis_to_cache(analysis_results, game_hash, username, game_type):
         print(f"  Warning: Could not save to cache file {cache_file}: {e}")
 
 
-def analyze_game_with_engine(pgn_string, engine_path, time_limit=ENGINE_TIME_LIMIT, username_to_analyze=CHESSCOM_USERNAME):
+def _extract_opening_name(headers):
+    """
+    Extract a human-readable opening name from PGN headers (ECOUrl slug, Opening, or ECO).
+    """
+    eco_url = headers.get("ECOUrl", "").strip()
+    if eco_url:
+        slug = eco_url.split("?")[0].split("#")[0].rstrip("/").rsplit("/", 1)[-1]
+        if slug:
+            return slug.replace("-", " ")
+    opening = headers.get("Opening", "").strip()
+    if opening:
+        return opening
+    return headers.get("ECO", "").strip()
+
+
+def _parse_rating(value):
+    """
+    Parse a PGN Elo header string into an int, or return None if unavailable/invalid.
+    """
+    if value is None:
+        return None
+    text = str(value).strip()
+    return int(text) if text.isdigit() else None
+
+
+def _build_engine_limit(time_limit, analysis_depth):
+    """
+    Build a python-chess Limit from time_limit and optional analysis_depth.
+    """
+    if analysis_depth and analysis_depth > 0:
+        return chess.engine.Limit(depth=analysis_depth)
+    return chess.engine.Limit(time=time_limit)
+
+
+def analyze_game_with_engine(
+    pgn_string,
+    engine_path,
+    time_limit=ENGINE_TIME_LIMIT,
+    username_to_analyze=CHESSCOM_USERNAME,
+    max_eval_cp=MAX_EVAL_FOR_TRAINING_CP,
+    analysis_depth=ANALYSIS_DEPTH,
+):
     """
     Analyzes a single PGN game using a UCI chess engine (Stockfish)
     and identifies blunders/mistakes made by the specified user.
+
+    Reuses post-move evaluations as the next ply's pre-move evaluation for ~2-3x faster
+    analysis, filters out already-decided positions beyond max_eval_cp, and runs MultiPV=3
+    on flagged errors to collect acceptable moves and the best continuation line.
 
     Args:
         pgn_string (str): The PGN string of the game.
         engine_path (str): Path to the Stockfish executable.
         time_limit (float): Time in seconds for engine to think per move.
-        username_to_analyze (str): The username whose
+        username_to_analyze (str): The username whose moves to analyze.
+        max_eval_cp (int): Skip flagging positions where |eval_before_move_cp| > max_eval_cp.
+        analysis_depth (int): Optional fixed search depth (if > 0, used instead of time_limit).
 
     Returns:
         list: A list of dictionaries, each representing a problematic position.
-              Each dictionary contains:
-              - "fen": FEN string of the position *after* the problematic move.
-              - "move_number": The move number (e.g., 1 for 1.e4).
-              - "player_color": "white" or "black" for the player who made the move.
-              - "player_move": The move made by the player in UCI format (e.g., "e2e4").
-              - "eval_before_move_cp": Engine evaluation before the player's move (in centipawns, from player's perspective).
-              - "eval_after_move_cp": Engine evaluation after the player's move (in centipawns, from player's perspective).
-              - "best_move": The engine's best move from the *original* position (before the player's move).
-              - "error_type": "Blunder", "Mistake", or potentially "Inaccuracy" (if added).
-              - "game_url": URL of the game on Chess.com (if available in PGN headers).
     """
     problematic_positions = []
     engine = None
@@ -272,36 +319,52 @@ def analyze_game_with_engine(pgn_string, engine_path, time_limit=ENGINE_TIME_LIM
             print("  Warning: Could not parse PGN. Skipping game.")
             return []
 
+        headers = game.headers
+        white_name = headers.get("White", "")
+        black_name = headers.get("Black", "")
+
         # Determine which player is the user based on game headers
-        user_is_white = game.headers.get("White", "").lower() == username_to_analyze.lower()
-        user_is_black = game.headers.get("Black", "").lower() == username_to_analyze.lower()
+        user_is_white = white_name.lower() == username_to_analyze.lower()
+        user_is_black = black_name.lower() == username_to_analyze.lower()
 
         if not user_is_white and not user_is_black:
-            # print(f"  User '{username_to_analyze}' not found in game headers. Skipping analysis for this game.")
-            return [] # User was not one of the players in this game
+            return []  # User was not one of the players in this game
 
+        white_rating = _parse_rating(headers.get("WhiteElo"))
+        black_rating = _parse_rating(headers.get("BlackElo"))
+        game_url = headers.get("Link") or headers.get("Site", "N/A")
+        game_date = headers.get("UTCDate") or headers.get("Date", "")
+        time_control = headers.get("TimeControl", "")
+        result = headers.get("Result", "")
+        opening = _extract_opening_name(headers)
+
+        limit = _build_engine_limit(time_limit, analysis_depth)
         board = game.board()
-        move_number = 0
-        
+        info_before = None
+
         # Iterate through the moves in the game
         for move in game.mainline_moves():
-            move_number += 1
-            # Determine whose turn it was before the move
-            current_player_color = "white" if board.turn == chess.WHITE else "black"
-            player_who_moved = game.headers.get("White") if board.turn == chess.WHITE else game.headers.get("Black")
+            # Evaluate initial position once; subsequent plies reuse previous info_after
+            if info_before is None:
+                info_before = engine.analyse(board, limit)
 
-            # Get evaluation BEFORE the current move is made
-            # Analyze from the perspective of the player whose turn it is
-            info_before = engine.analyse(board, chess.engine.Limit(time=time_limit))
-            # Score is from the perspective of the side to move.
+            # Capture pre-move metadata
+            current_player_color = "white" if board.turn == chess.WHITE else "black"
+            player_who_moved = white_name if board.turn == chess.WHITE else black_name
+            opponent_name = black_name if board.turn == chess.WHITE else white_name
+            player_rating = white_rating if board.turn == chess.WHITE else black_rating
+            opponent_rating = black_rating if board.turn == chess.WHITE else white_rating
+            move_number = board.fullmove_number
+            fen_before = board.fen()
+
+            # Score before move is from the perspective of the side to move (player making the move)
             eval_before_move_cp = info_before["score"].relative.score(mate_score=10000)
 
             # Make the move on the board
             board.push(move)
 
-            # Get evaluation AFTER the current move has been made
-            # Now, the score is from the perspective of the *next* player to move (opponent)
-            info_after = engine.analyse(board, chess.engine.Limit(time=time_limit))
+            # Get evaluation AFTER the current move has been made (opponent's perspective)
+            info_after = engine.analyse(board, limit)
             # Convert to the perspective of the player who *just* moved for comparison
             eval_after_move_cp = info_after["score"].relative.score(mate_score=10000) * -1
 
@@ -311,33 +374,89 @@ def analyze_game_with_engine(pgn_string, engine_path, time_limit=ENGINE_TIME_LIM
 
             # Check if the move was made by the target user and if it's an error
             if player_who_moved and player_who_moved.lower() == username_to_analyze.lower():
-                error_type = None
-                if eval_drop >= BLUNDER_THRESHOLD_CP:
-                    error_type = "Blunder"
-                elif eval_drop >= MISTAKE_THRESHOLD_CP:
-                    error_type = "Mistake"
-                # You can add a threshold for "Inaccuracy" here if desired, e.g.,
-                # elif eval_drop >= INACCURACY_THRESHOLD_CP:
-                #     error_type = "Inaccuracy"
+                # Noise filter: skip already-decided positions
+                if abs(eval_before_move_cp) <= max_eval_cp:
+                    error_type = None
+                    if eval_drop >= BLUNDER_THRESHOLD_CP:
+                        error_type = "Blunder"
+                    elif eval_drop >= MISTAKE_THRESHOLD_CP:
+                        error_type = "Mistake"
 
-                if error_type:
-                    # To find the best move, we need to go back to the position *before* the user's move
-                    board.pop()
-                    best_move_info = engine.analyse(board, chess.engine.Limit(time=time_limit))
-                    best_move_uci = best_move_info["pv"][0].uci() if best_move_info["pv"] else "N/A"
-                    board.push(move) # Push the user's move back to continue game analysis
+                    if error_type:
+                        fen_after = board.fen()
+                        best_move_uci = "N/A"
+                        best_move_san = ""
+                        player_move_san = ""
+                        acceptable_moves = []
+                        best_line_uci = []
+                        best_line_san = []
 
-                    problematic_positions.append({
-                        "fen": board.fen(), # FEN *after* the problematic move
-                        "move_number": move_number,
-                        "player_color": current_player_color,
-                        "player_move": move.uci(),
-                        "eval_before_move_cp": eval_before_move_cp,
-                        "eval_after_move_cp": eval_after_move_cp,
-                        "best_move": best_move_uci,
-                        "error_type": error_type,
-                        "game_url": game.headers.get("Site", "N/A") # Get game URL if available
-                    })
+                        # Temporarily pop the move to run MultiPV=3 and compute SAN from pre-move board
+                        board.pop()
+                        try:
+                            player_move_san = board.san(move)
+                            multipv_infos = engine.analyse(board, limit, multipv=3)
+                            if isinstance(multipv_infos, dict):
+                                multipv_infos = [multipv_infos]
+
+                            valid_lines = [info for info in multipv_infos if info.get("pv")]
+                            if not valid_lines and info_before.get("pv"):
+                                valid_lines = [info_before]
+
+                            if valid_lines:
+                                top_info = valid_lines[0]
+                                top_pv = top_info["pv"]
+                                best_move_obj = top_pv[0]
+                                best_move_uci = best_move_obj.uci()
+                                best_move_san = board.san(best_move_obj)
+
+                                top_score = top_info["score"].relative.score(mate_score=10000)
+                                acceptable_moves = [best_move_uci]
+                                for pv_info in valid_lines[1:]:
+                                    cand_uci = pv_info["pv"][0].uci()
+                                    cand_score = pv_info["score"].relative.score(mate_score=10000)
+                                    if (
+                                        top_score - cand_score <= ACCEPTABLE_MOVE_TOLERANCE_CP
+                                        and cand_uci not in acceptable_moves
+                                    ):
+                                        acceptable_moves.append(cand_uci)
+
+                                best_line_moves = top_pv[:5]
+                                best_line_uci = [m.uci() for m in best_line_moves]
+                                best_line_san = board.copy().variation_san(best_line_moves).split()
+                        finally:
+                            board.push(move)  # Always push the user's move back to continue game analysis
+
+                        problematic_positions.append({
+                            "fen_before": fen_before,
+                            "fen": fen_after,
+                            "move_number": move_number,
+                            "player_color": current_player_color,
+                            "player_move": move.uci(),
+                            "player_move_san": player_move_san,
+                            "eval_before_move_cp": eval_before_move_cp,
+                            "eval_after_move_cp": eval_after_move_cp,
+                            "best_move": best_move_uci,
+                            "best_move_san": best_move_san,
+                            "acceptable_moves": acceptable_moves,
+                            "best_line_uci": best_line_uci,
+                            "best_line_san": best_line_san,
+                            "error_type": error_type,
+                            "game_url": game_url,
+                            "game_date": game_date,
+                            "player_name": player_who_moved or username_to_analyze,
+                            "white": white_name,
+                            "black": black_name,
+                            "opponent_name": opponent_name,
+                            "player_rating": player_rating,
+                            "opponent_rating": opponent_rating,
+                            "time_control": time_control,
+                            "result": result,
+                            "opening": opening,
+                        })
+
+            # Reuse post-move evaluation as the next ply's pre-move evaluation
+            info_before = info_after
 
     except chess.engine.EngineError as e:
         print(f"  Chess engine error for game: {e}. Ensure Stockfish path is correct and it's executable.")
@@ -349,7 +468,15 @@ def analyze_game_with_engine(pgn_string, engine_path, time_limit=ENGINE_TIME_LIM
     return problematic_positions
 
 
-def analyze_game_with_caching(pgn_string, engine_path, time_limit, username_to_analyze, game_type):
+def analyze_game_with_caching(
+    pgn_string,
+    engine_path,
+    time_limit,
+    username_to_analyze,
+    game_type,
+    max_eval_cp=MAX_EVAL_FOR_TRAINING_CP,
+    analysis_depth=ANALYSIS_DEPTH,
+):
     """
     Analyze a game with caching support - check cache first, then analyze if needed.
     
@@ -359,6 +486,8 @@ def analyze_game_with_caching(pgn_string, engine_path, time_limit, username_to_a
         time_limit (float): Time in seconds for engine to think per move.
         username_to_analyze (str): The username whose moves we want to analyze for errors.
         game_type (str): Type of game (for cache organization).
+        max_eval_cp (int): Skip flagging positions where |eval_before_move_cp| > max_eval_cp.
+        analysis_depth (int): Optional fixed search depth (if > 0, used instead of time_limit).
         
     Returns:
         list: Analysis results (from cache or fresh analysis).
@@ -373,7 +502,14 @@ def analyze_game_with_caching(pgn_string, engine_path, time_limit, username_to_a
         return cached_results
     
     # No cache found, perform fresh analysis
-    analysis_results = analyze_game_with_engine(pgn_string, engine_path, time_limit, username_to_analyze)
+    analysis_results = analyze_game_with_engine(
+        pgn_string,
+        engine_path,
+        time_limit,
+        username_to_analyze,
+        max_eval_cp=max_eval_cp,
+        analysis_depth=analysis_depth,
+    )
     
     # Save results to cache for future use
     save_analysis_to_cache(analysis_results, game_hash, username_to_analyze, game_type)
@@ -386,7 +522,16 @@ def analyze_game_with_caching_parallel(args_tuple):
     return analyze_game_with_caching(*args_tuple)
 
 
-def analyze_games_in_parallel(pgns, stockfish_path, time_limit, username, game_type, max_workers=MAX_WORKERS):
+def analyze_games_in_parallel(
+    pgns,
+    stockfish_path,
+    time_limit,
+    username,
+    game_type,
+    max_workers=MAX_WORKERS,
+    max_eval_cp=MAX_EVAL_FOR_TRAINING_CP,
+    analysis_depth=ANALYSIS_DEPTH,
+):
     """
     Analyze multiple games in parallel using ProcessPoolExecutor.
     Returns all problematic positions from all games.
@@ -398,7 +543,7 @@ def analyze_games_in_parallel(pgns, stockfish_path, time_limit, username, game_t
           print(f"Submitting game {i+1}/{len(pgns)} for analysis...")
           futures.append(executor.submit(
                 analyze_game_with_caching_parallel,
-                (pgn, stockfish_path, time_limit, username, game_type)
+                (pgn, stockfish_path, time_limit, username, game_type, max_eval_cp, analysis_depth)
             ))
         with tqdm(total=len(futures), desc="Analyzing games") as pbar:
             for future in as_completed(futures):
@@ -486,6 +631,13 @@ Examples:
         action="store_true",
         help="Clear all cached analysis results before running"
     )
+
+    parser.add_argument(
+        "--max-eval",
+        type=int,
+        default=MAX_EVAL_FOR_TRAINING_CP,
+        help=f"Skip flagging positions where |eval_before| exceeds this centipawn threshold (default: {MAX_EVAL_FOR_TRAINING_CP})"
+    )
     
     return parser.parse_args()
 
@@ -550,9 +702,14 @@ def main():
     print(f"  Game Type: {game_type}")
     print(f"  Stockfish Path: {stockfish_path}")
     print(f"  Output Directory: {OUTPUT_DIR}")
-    print(f"  Engine Time Limit per move: {ENGINE_TIME_LIMIT} seconds")
+    print(f"  Cache Version: {CACHE_VERSION}")
+    if ANALYSIS_DEPTH > 0:
+        print(f"  Engine Analysis Depth: {ANALYSIS_DEPTH}")
+    else:
+        print(f"  Engine Time Limit per move: {ENGINE_TIME_LIMIT} seconds")
     print(f"  Blunder Threshold: {BLUNDER_THRESHOLD_CP} centipawns")
     print(f"  Mistake Threshold: {MISTAKE_THRESHOLD_CP} centipawns")
+    print(f"  Max Eval for Training (noise filter): {args.max_eval} centipawns")
     if max_games:
         print(f"  Max Games to Analyze: {max_games} {'(test mode)' if args.test else ''}")
 
@@ -567,7 +724,14 @@ def main():
     # 2. Analyze Games (parallelized)
     print("\n--- Step 2: Analyzing Downloaded Games ---")
     all_problematic_positions = analyze_games_in_parallel(
-        pgns, stockfish_path, ENGINE_TIME_LIMIT, username, game_type, max_workers=MAX_WORKERS
+        pgns,
+        stockfish_path,
+        ENGINE_TIME_LIMIT,
+        username,
+        game_type,
+        max_workers=MAX_WORKERS,
+        max_eval_cp=args.max_eval,
+        analysis_depth=ANALYSIS_DEPTH,
     )
 
     print(f"\nTotal problematic positions identified across all games: {len(all_problematic_positions)}")

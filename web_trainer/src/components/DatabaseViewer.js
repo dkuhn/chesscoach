@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import ChessTrainingAPI from "../utils/ChessTrainingAPI";
 
 function DatabaseViewer() {
@@ -13,8 +13,11 @@ function DatabaseViewer() {
   const [error, setError] = useState(null);
   const [activeTab, setActiveTab] = useState('training_stats');
   const [isBackendAvailable, setIsBackendAvailable] = useState(false);
+  const [statusMessage, setStatusMessage] = useState(null);
+  const [isImporting, setIsImporting] = useState(false);
 
-  const api = new ChessTrainingAPI();
+  const api = useRef(new ChessTrainingAPI());
+  const fileInputRef = useRef(null);
 
   useEffect(() => {
     fetchDatabaseContent();
@@ -26,7 +29,7 @@ function DatabaseViewer() {
     
     try {
       // Check backend availability first
-      const backendAvailable = await api.checkBackendAvailability();
+      const backendAvailable = await api.current.checkBackendAvailability();
       setIsBackendAvailable(backendAvailable);
       
       if (!backendAvailable) {
@@ -54,6 +57,7 @@ function DatabaseViewer() {
   };
 
   const exportData = async () => {
+    setStatusMessage(null);
     try {
       const response = await fetch('http://localhost:8000/api/export');
       if (!response.ok) {
@@ -70,10 +74,46 @@ function DatabaseViewer() {
       a.click();
       document.body.removeChild(a);
       URL.revokeObjectURL(url);
+      setStatusMessage({ type: 'success', text: 'Database backup exported successfully.' });
       
     } catch (err) {
       console.error('Error exporting data:', err);
-      alert(`Failed to export data: ${err.message}`);
+      setStatusMessage({ type: 'error', text: `Failed to export data: ${err.message}` });
+    }
+  };
+
+  const handleImportClick = () => {
+    if (fileInputRef.current) {
+      fileInputRef.current.click();
+    }
+  };
+
+  const handleImportFile = async (event) => {
+    const file = event.target.files && event.target.files[0];
+    // Reset input so the same file can be selected again if needed
+    event.target.value = '';
+    if (!file) return;
+
+    setStatusMessage(null);
+    setIsImporting(true);
+
+    try {
+      const text = await file.text();
+      let parsed;
+      try {
+        parsed = JSON.parse(text);
+      } catch (parseErr) {
+        throw new Error(`Invalid JSON file: ${parseErr.message}`);
+      }
+
+      await api.current.importData(parsed);
+      setStatusMessage({ type: 'success', text: `Backup "${file.name}" imported successfully!` });
+      await fetchDatabaseContent();
+    } catch (err) {
+      console.error('Error importing data:', err);
+      setStatusMessage({ type: 'error', text: `Failed to import backup: ${err.message}` });
+    } finally {
+      setIsImporting(false);
     }
   };
 
@@ -82,21 +122,16 @@ function DatabaseViewer() {
       return;
     }
     
+    setStatusMessage(null);
     try {
-      const response = await fetch('http://localhost:8000/api/reset', {
-        method: 'POST'
-      });
+      await api.current.clearAllData();
       
-      if (!response.ok) {
-        throw new Error(`HTTP error! status: ${response.status}`);
-      }
-      
-      alert("Database cleared successfully!");
+      setStatusMessage({ type: 'success', text: 'Database cleared successfully!' });
       fetchDatabaseContent(); // Refresh the data
       
     } catch (err) {
       console.error('Error clearing database:', err);
-      alert(`Failed to clear database: ${err.message}`);
+      setStatusMessage({ type: 'error', text: `Failed to clear database: ${err.message}` });
     }
   };
 
@@ -252,12 +287,49 @@ function DatabaseViewer() {
           {isBackendAvailable ? '🟢 Backend Connected' : '🔴 Backend Offline'}
         </div>
 
+        {/* Inline Status Banner */}
+        {statusMessage && (
+          <div style={{
+            marginBottom: '20px',
+            padding: '12px 15px',
+            backgroundColor: statusMessage.type === 'success' ? '#d4edda' : '#f8d7da',
+            color: statusMessage.type === 'success' ? '#155724' : '#721c24',
+            border: `1px solid ${statusMessage.type === 'success' ? '#c3e6cb' : '#f5c6cb'}`,
+            borderRadius: '6px',
+            fontSize: '14px',
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            gap: '12px'
+          }}>
+            <span>
+              {statusMessage.type === 'success' ? '✅ ' : '❌ '}
+              {statusMessage.text}
+            </span>
+            <button
+              onClick={() => setStatusMessage(null)}
+              aria-label="Dismiss status message"
+              style={{
+                background: 'transparent',
+                border: 'none',
+                color: 'inherit',
+                fontSize: '18px',
+                fontWeight: 'bold',
+                cursor: 'pointer',
+                lineHeight: 1,
+                padding: '0 4px'
+              }}
+            >
+              ×
+            </button>
+          </div>
+        )}
+
         {/* Action Buttons */}
-        <div style={{ marginBottom: '20px' }}>
+        <div style={{ marginBottom: '20px', display: 'flex', flexWrap: 'wrap', gap: '10px', alignItems: 'center' }}>
           <button 
             onClick={fetchDatabaseContent}
             style={{
-              marginRight: '10px',
               padding: '8px 16px',
               backgroundColor: '#28a745',
               color: 'white',
@@ -274,7 +346,6 @@ function DatabaseViewer() {
             onClick={exportData}
             disabled={!isBackendAvailable}
             style={{
-              marginRight: '10px',
               padding: '8px 16px',
               backgroundColor: isBackendAvailable ? '#17a2b8' : '#6c757d',
               color: 'white',
@@ -285,6 +356,29 @@ function DatabaseViewer() {
             }}
           >
             📥 Export Data
+          </button>
+
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".json"
+            onChange={handleImportFile}
+            style={{ display: 'none' }}
+          />
+          <button
+            onClick={handleImportClick}
+            disabled={!isBackendAvailable || isImporting}
+            style={{
+              padding: '8px 16px',
+              backgroundColor: (isBackendAvailable && !isImporting) ? '#007bff' : '#6c757d',
+              color: 'white',
+              border: 'none',
+              borderRadius: '4px',
+              cursor: (isBackendAvailable && !isImporting) ? 'pointer' : 'not-allowed',
+              fontSize: '14px'
+            }}
+          >
+            {isImporting ? '⏳ Importing...' : '📤 Import Backup'}
           </button>
           
           <button 

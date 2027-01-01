@@ -1,6 +1,13 @@
-import React, { useState } from "react";
+import React from "react";
 
-function NavigationBar({ currentView, onViewChange, trainingProgress }) {
+function NavigationBar({
+  currentView,
+  onViewChange,
+  trainingProgress,
+  datasets,
+  selectedDataset,
+  onDatasetChange
+}) {
   const views = [
     { id: "training-modes", label: "Training Modes", icon: "🎯" },
     { id: "spaced-repetition", label: "Spaced Repetition", icon: "🧠" },
@@ -23,6 +30,8 @@ function NavigationBar({ currentView, onViewChange, trainingProgress }) {
         display: "flex", 
         justifyContent: "space-between", 
         alignItems: "center",
+        flexWrap: "wrap",
+        gap: "12px",
         padding: "0 20px"
       }}>
         <div style={{ 
@@ -36,7 +45,7 @@ function NavigationBar({ currentView, onViewChange, trainingProgress }) {
           Chess Training Center
         </div>
         
-        <div style={{ display: "flex", gap: "5px" }}>
+        <div style={{ display: "flex", gap: "5px", flexWrap: "wrap" }}>
           {views.map((view) => (
             <button
               key={view.id}
@@ -72,23 +81,64 @@ function NavigationBar({ currentView, onViewChange, trainingProgress }) {
           ))}
         </div>
 
-        {trainingProgress && (
-          <div style={{ 
-            color: "white", 
-            fontSize: "14px",
+        {(trainingProgress || (datasets && datasets.length > 0)) && (
+          <div style={{
             display: "flex",
             alignItems: "center",
-            gap: "10px"
+            gap: "12px"
           }}>
-            <span>Progress:</span>
-            <div style={{
-              backgroundColor: "#34495e",
-              padding: "4px 8px",
-              borderRadius: "4px",
-              fontWeight: "bold"
-            }}>
-              {trainingProgress.solved}/{trainingProgress.total}
-            </div>
+            {datasets && datasets.length > 0 && (
+              <select
+                aria-label="Select dataset"
+                value={selectedDataset || ""}
+                onChange={(e) => onDatasetChange && onDatasetChange(e.target.value)}
+                style={{
+                  backgroundColor: "#34495e",
+                  color: "white",
+                  border: "1px solid #4a6278",
+                  borderRadius: "6px",
+                  padding: "6px 10px",
+                  fontSize: "13px",
+                  cursor: "pointer",
+                  maxWidth: "240px"
+                }}
+              >
+                {datasets.map((dataset) => {
+                  const id = dataset.dataset_id || dataset.id;
+                  const label = dataset.name || dataset.display_name || id;
+                  const count = dataset.position_count ?? dataset.count;
+                  return (
+                    <option
+                      key={id}
+                      value={id}
+                      style={{ backgroundColor: "#2c3e50", color: "white" }}
+                    >
+                      {count !== undefined && count !== null ? `${label} (${count})` : label}
+                    </option>
+                  );
+                })}
+              </select>
+            )}
+
+            {trainingProgress && (
+              <div style={{ 
+                color: "white", 
+                fontSize: "14px",
+                display: "flex",
+                alignItems: "center",
+                gap: "10px"
+              }}>
+                <span>Progress:</span>
+                <div style={{
+                  backgroundColor: "#34495e",
+                  padding: "4px 8px",
+                  borderRadius: "4px",
+                  fontWeight: "bold"
+                }}>
+                  {trainingProgress.solved}/{trainingProgress.total}
+                </div>
+              </div>
+            )}
           </div>
         )}
       </div>

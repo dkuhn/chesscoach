@@ -1,4 +1,13 @@
-// API Service for Chess Training Statistics
+// Deterministic, index-independent problem ID
+export function getProblemId(position) {
+  if (!position) return '';
+  const fen = position.fen_before || position.fen || '';
+  const move = position.player_move || '';
+  const moveNumber = position.move_number ?? '';
+  return `${fen}|${move}|${moveNumber}`;
+}
+
+// API Service for Chess Training Statistics (snake_case contract)
 class ChessTrainingAPI {
   constructor(baseURL = 'http://localhost:8000/api') {
     this.baseURL = baseURL;
@@ -30,23 +39,23 @@ class ChessTrainingAPI {
     }
   }
 
-  // Get current statistics
+  // Get current statistics (snake_case)
   async getStats() {
     try {
       const stats = await this.apiCall(`/stats?user_id=${this.userId}`);
       
       // Ensure all required properties exist with default values
       return {
-        totalProblems: stats.totalProblems || 0,
-        totalCorrect: stats.totalCorrect || 0,
-        totalAttempts: stats.totalAttempts || 0,
-        successRate: stats.successRate || 0,
+        total_problems: stats.total_problems || 0,
+        total_correct: stats.total_correct || 0,
+        total_attempts: stats.total_attempts || 0,
+        success_rate: stats.success_rate || 0,
         streak: stats.streak || 0,
-        bestStreak: stats.bestStreak || 0,
-        lastUpdate: stats.lastUpdate || new Date().toISOString(),
-        problemStats: stats.problemStats || {},
-        categoryStats: stats.categoryStats || {},
-        dailyStats: stats.dailyStats || {}
+        best_streak: stats.best_streak || 0,
+        last_update: stats.last_update || new Date().toISOString(),
+        problem_stats: stats.problem_stats || {},
+        category_stats: stats.category_stats || {},
+        daily_stats: stats.daily_stats || {}
       };
     } catch (error) {
       console.error('Error loading stats:', error);
@@ -54,24 +63,22 @@ class ChessTrainingAPI {
     }
   }
 
-  // Get default statistics structure (fallback)
+  // Get default statistics structure (fallback, snake_case)
   getDefaultStats() {
     return {
-      totalProblems: 0,
-      totalCorrect: 0,
-      totalAttempts: 0,
-      successRate: 0,
+      total_problems: 0,
+      total_correct: 0,
+      total_attempts: 0,
+      success_rate: 0,
       streak: 0,
-      bestStreak: 0,
-      lastUpdate: new Date().toISOString(),
-      problemStats: {},
-      categoryStats: {
-        blunders: { total: 0, correct: 0, attempts: 0 },
-        mistakes: { total: 0, correct: 0, attempts: 0 },
-        white: { total: 0, correct: 0, attempts: 0 },
-        black: { total: 0, correct: 0, attempts: 0 }
+      best_streak: 0,
+      last_update: new Date().toISOString(),
+      problem_stats: {},
+      category_stats: {
+        error_type: {},
+        player_color: {}
       },
-      dailyStats: {},
+      daily_stats: {}
     };
   }
 
@@ -114,19 +121,29 @@ class ChessTrainingAPI {
     }
   }
 
+  // Get spaced repetition queue from backend
+  async getSpacedRepetitionQueue(maxProblems = 50) {
+    try {
+      return await this.apiCall(`/spaced-repetition/queue?user_id=${this.userId}&max_problems=${maxProblems}`);
+    } catch (error) {
+      console.error('Error loading spaced repetition queue:', error);
+      throw error;
+    }
+  }
+
   // Create or update a training session
   async saveSession(session) {
     try {
       return await this.apiCall(`/sessions?user_id=${this.userId}`, {
         method: 'POST',
         body: JSON.stringify({
-          session_id: session.id.toString(),
-          start_time: session.startTime,
-          end_time: session.endTime,
+          session_id: (session.session_id || session.id).toString(),
+          start_time: session.start_time,
+          end_time: session.end_time,
           problems: session.problems || [],
-          total_attempts: session.totalAttempts || 0,
-          correct_answers: session.correctAnswers || 0,
-          completed_problems: session.completedProblems || 0
+          total_attempts: session.total_attempts || 0,
+          correct_answers: session.correct_answers || 0,
+          completed_problems: session.completed_problems || 0
         })
       });
     } catch (error) {
@@ -135,22 +152,22 @@ class ChessTrainingAPI {
     }
   }
 
-  // Start a new training session
+  // Start a new training session (snake_case)
   startSession() {
     return {
-      id: Date.now(),
-      startTime: new Date().toISOString(),
-      endTime: null,
+      session_id: Date.now().toString(),
+      start_time: new Date().toISOString(),
+      end_time: null,
       problems: [],
-      totalAttempts: 0,
-      correctAnswers: 0,
-      completedProblems: 0
+      total_attempts: 0,
+      correct_answers: 0,
+      completed_problems: 0
     };
   }
 
   // End and save a training session
   async endSession(session) {
-    session.endTime = new Date().toISOString();
+    session.end_time = new Date().toISOString();
     await this.saveSession(session);
     return session;
   }
@@ -186,6 +203,28 @@ class ChessTrainingAPI {
       });
     } catch (error) {
       console.error('Error importing data:', error);
+      throw error;
+    }
+  }
+
+  // List available analysis datasets
+  async getDatasets() {
+    try {
+      const data = await this.apiCall('/datasets');
+      return data.datasets || [];
+    } catch (error) {
+      console.error('Error loading datasets:', error);
+      throw error;
+    }
+  }
+
+  // Get positions for a specific dataset
+  async getDataset(datasetId) {
+    try {
+      const data = await this.apiCall(`/datasets/${encodeURIComponent(datasetId)}`);
+      return Array.isArray(data) ? data : (data.positions || []);
+    } catch (error) {
+      console.error(`Error loading dataset ${datasetId}:`, error);
       throw error;
     }
   }

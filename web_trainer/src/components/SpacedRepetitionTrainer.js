@@ -1,19 +1,9 @@
 import React, { useState, useEffect, useRef } from "react";
 import ChessboardTrainer from "./ChessboardTrainer";
-import ChessTrainingAPI from "../utils/ChessTrainingAPI";
+import ChessTrainingAPI, { getProblemId } from "../utils/ChessTrainingAPI";
 
-// Spaced repetition intervals (in days)
-const REPETITION_INTERVALS = {
-  0: 0,     // New/failed problems - show immediately
-  1: 1,     // First success - show in 1 day
-  2: 3,     // Second success - show in 3 days
-  3: 7,     // Third success - show in 1 week
-  4: 14,    // Fourth success - show in 2 weeks
-  5: 30,    // Fifth success - show in 1 month
-  6: 90,    // Sixth success - show in 3 months
-  7: 180,   // Seventh success - show in 6 months
-  8: 365    // Mastered - show in 1 year
-};
+const MAX_NEW_PROBLEMS = 10;
+const MAX_REVIEW_PROBLEMS = 50;
 
 function SpacedRepetitionTrainer({ positions }) {
   // Filter state: 'all', 'blunder', 'mistake'
@@ -23,7 +13,6 @@ function SpacedRepetitionTrainer({ positions }) {
   const [solved, setSolved] = useState([]);
   const [attempts, setAttempts] = useState([]); // Track attempts per position
   const [isLoading, setIsLoading] = useState(true);
-  const [stats, setStats] = useState(null);
   const [sessionStats, setSessionStats] = useState({
     studied: 0,
     correct: 0,
@@ -31,6 +20,7 @@ function SpacedRepetitionTrainer({ positions }) {
     reviewProblems: 0,
     autoRevealed: 0
   });
+  const [sessionCompleteSummary, setSessionCompleteSummary] = useState(null);
   const [queueInfo, setQueueInfo] = useState({
     due: 0,
     new: 0,
@@ -44,17 +34,10 @@ function SpacedRepetitionTrainer({ positions }) {
 
   const MAX_ATTEMPTS = 3; // Auto-reveal after 3 failed attempts
 
-
   useEffect(() => {
     initializeSpacedRepetition();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [positions, errorTypeFilter]);
-
-  // Update queue info when positions change
-  useEffect(() => {
-    if (currentPositions.length > 0) {
-      updateQueueInfo();
-    }
-  }, [currentPositions, stats]);
 
   // Filter positions by error type
   const getFilteredPositions = () => {
@@ -64,215 +47,137 @@ function SpacedRepetitionTrainer({ positions }) {
     );
   };
 
+  // Build queue and counts using backend /api/spaced-repetition/queue as the single source of truth
+  const buildQueueFromBackend = (filteredPositions, currentStats, queueData) => {
+    const positionMap = new Map();
+    for (const pos of filteredPositions) {
+      const pid = getProblemId(pos);
+      if (!positionMap.has(pid)) {
+        positionMap.set(pid, pos);
+      }
+    }
+
+    // Collect due positions in the exact priority order returned by backend
+    const duePositions = [];
+    const seenDueIds = new Set();
+    const backendDue = Array.isArray(queueData?.due_problems) ? queueData.due_problems : [];
+    for (const item of backendDue) {
+      const pid = item.problem_id;
+      if (positionMap.has(pid) && !seenDueIds.has(pid)) {
+        duePositions.push(positionMap.get(pid));
+        seenDueIds.add(pid);
+      }
+    }
+
+    // Collect unseen ("new") positions in filteredPositions not in problem_stats
+    const problemStats = currentStats?.problem_stats || {};
+    const newPositions = [];
+    const seenNewIds = new Set();
+    for (const pos of filteredPositions) {
+      const pid = getProblemId(pos);
+      if (!problemStats[pid] && !seenDueIds.has(pid) && !seenNewIds.has(pid)) {
+        newPositions.push(pos);
+        seenNewIds.add(pid);
+      }
+    }
+
+    const selectedDue = duePositions.slice(0, MAX_REVIEW_PROBLEMS);
+    const selectedNew = newPositions.slice(0, MAX_NEW_PROBLEMS);
+
+    // Keep highest-priority due problems first, followed by new problems
+    const scheduledPositions = [...selectedDue, ...selectedNew];
+
+    return {
+      scheduledPositions,
+      queueCounts: {
+        due: duePositions.length,
+        new: newPositions.length,
+        total: filteredPositions.length
+      }
+    };
+  };
+
   const initializeSpacedRepetition = async () => {
     setIsLoading(true);
+    setSessionCompleteSummary(null);
+    setCurrentIndex(0);
+    setAutoRevealTriggered(false);
     
+    const filteredPositions = getFilteredPositions();
+
     try {
       // Check backend availability
       const backendAvailable = await apiService.current.checkBackendAvailability();
       setIsBackendAvailable(backendAvailable);
-      
 
-      const filteredPositions = getFilteredPositions();
       if (!backendAvailable) {
-        // If backend unavailable, just show filtered positions
-        setCurrentPositions(filteredPositions.slice(0, 20)); // Limit to 20 for performance
-        setSolved(new Array(Math.min(20, filteredPositions.length)).fill(false));
-        setAttempts(new Array(Math.min(20, filteredPositions.length)).fill(0));
+        // Graceful offline fallback
+        const fallbackPositions = filteredPositions.slice(0, 20);
+        setCurrentPositions(fallbackPositions);
+        setSolved(new Array(fallbackPositions.length).fill(false));
+        setAttempts(new Array(fallbackPositions.length).fill(0));
+        setQueueInfo({
+          due: 0,
+          new: filteredPositions.length,
+          total: filteredPositions.length
+        });
         setIsLoading(false);
         return;
       }
 
-      // Get current statistics
-      const currentStats = await apiService.current.getStats();
-      setStats(currentStats);
+      // Fetch stats and backend spaced-repetition queue in parallel
+      const [currentStats, queueData] = await Promise.all([
+        apiService.current.getStats(),
+        apiService.current.getSpacedRepetitionQueue(200)
+      ]);
 
-      // Calculate which positions to show based on spaced repetition
-      const scheduledPositions = await calculateSpacedRepetitionQueue(filteredPositions, currentStats);
+      const { scheduledPositions, queueCounts } = buildQueueFromBackend(
+        filteredPositions,
+        currentStats,
+        queueData
+      );
 
+      setQueueInfo(queueCounts);
       setCurrentPositions(scheduledPositions);
       setSolved(new Array(scheduledPositions.length).fill(false));
       setAttempts(new Array(scheduledPositions.length).fill(0));
       
     } catch (error) {
       console.error('Error initializing spaced repetition:', error);
-      // Fallback to showing all positions
-      setCurrentPositions(positions.slice(0, 20));
-      setSolved(new Array(20).fill(false));
-      setAttempts(new Array(20).fill(0));
+      // Graceful offline fallback on error
+      const fallbackPositions = filteredPositions.slice(0, 20);
+      setCurrentPositions(fallbackPositions);
+      setSolved(new Array(fallbackPositions.length).fill(false));
+      setAttempts(new Array(fallbackPositions.length).fill(0));
+      setQueueInfo({
+        due: 0,
+        new: filteredPositions.length,
+        total: filteredPositions.length
+      });
       setIsBackendAvailable(false);
     } finally {
       setIsLoading(false);
     }
   };
 
-  const calculateSpacedRepetitionQueue = async (allPositions, currentStats) => {
-    const now = new Date();
-    const today = now.toISOString().split('T')[0];
-    
-    const queuedPositions = [];
-    const problemStats = currentStats.problemStats || {};
-    
-    // Separate positions into categories
-    const newProblems = [];
-    const dueProblems = [];
-    const notDueProblems = [];
-    
-    for (let i = 0; i < allPositions.length; i++) {
-      const position = allPositions[i];
-      const problemId = `${position.fen}_${position.player_move}_${i}`;
-      const problemStat = problemStats[problemId];
-      
-      if (!problemStat) {
-        // New problem - never seen before
-        newProblems.push({ position, index: i, priority: 0, isNew: true });
-      } else {
-        const masteryLevel = calculateMasteryLevel(problemStat);
-        const daysSinceLastSeen = calculateDaysSince(problemStat.last_attempt);
-        const intervalDays = REPETITION_INTERVALS[masteryLevel] || 0;
-        
-        if (daysSinceLastSeen >= intervalDays || masteryLevel === 0) {
-          // Problem is due for review
-          const priority = calculatePriority(problemStat, daysSinceLastSeen, intervalDays);
-          dueProblems.push({ 
-            position, 
-            index: i, 
-            priority, 
-            masteryLevel, 
-            daysSinceLastSeen,
-            isNew: false 
-          });
-        } else {
-          notDueProblems.push({ 
-            position, 
-            index: i, 
-            priority: -1, 
-            masteryLevel, 
-            daysSinceLastSeen,
-            isNew: false 
-          });
-        }
-      }
-    }
-    
-    // Sort problems by priority (higher priority first)
-    dueProblems.sort((a, b) => b.priority - a.priority);
-    
-    // Limit new problems per session (similar to Anki)
-    const maxNewProblems = 10;
-    const maxReviewProblems = 50;
-    
-    const selectedNew = newProblems.slice(0, maxNewProblems);
-    const selectedDue = dueProblems.slice(0, maxReviewProblems);
-    
-    // Combine and shuffle for variety
-    const allSelected = [...selectedDue, ...selectedNew];
-    const shuffled = shuffleArray(allSelected);
-    
-    // Update queue info
-    setQueueInfo({
-      due: dueProblems.length,
-      new: newProblems.length,
-      total: allPositions.length
+  const handleStartNextSession = () => {
+    setSessionCompleteSummary(null);
+    setSessionStats({
+      studied: 0,
+      correct: 0,
+      newProblems: 0,
+      reviewProblems: 0,
+      autoRevealed: 0
     });
-    
-    return shuffled.map(item => item.position);
-  };
-
-  const calculateMasteryLevel = (problemStat) => {
-    if (!problemStat.solved) return 0; // Failed or never solved
-    
-    const attempts = problemStat.attempts || 1;
-    const firstTrySolved = problemStat.first_try_solved;
-    
-    if (firstTrySolved) {
-      // Reward first-try solves
-      return Math.min(3, attempts);
-    } else {
-      // Slower progression for multiple attempts
-      return Math.min(2, Math.floor(attempts / 2));
-    }
-  };
-
-  const calculateDaysSince = (lastAttemptStr) => {
-    if (!lastAttemptStr) return Infinity;
-    
-    try {
-      const lastAttempt = new Date(lastAttemptStr);
-      const now = new Date();
-      const diffTime = Math.abs(now - lastAttempt);
-      const diffDays = Math.floor(diffTime / (1000 * 60 * 60 * 24));
-      return diffDays;
-    } catch {
-      return Infinity;
-    }
-  };
-
-  const calculatePriority = (problemStat, daysSinceLastSeen, intervalDays) => {
-    let priority = 100;
-    
-    // Higher priority for overdue problems
-    if (daysSinceLastSeen > intervalDays) {
-      priority += (daysSinceLastSeen - intervalDays) * 10;
-    }
-    
-    // Higher priority for failed problems
-    if (!problemStat.solved) {
-      priority += 50;
-    }
-    
-    // Higher priority for problems with many attempts
-    priority += (problemStat.attempts || 0) * 5;
-    
-    // Lower priority for recently mastered problems
-    const masteryLevel = calculateMasteryLevel(problemStat);
-    priority -= masteryLevel * 20;
-    
-    return priority;
-  };
-
-  const shuffleArray = (array) => {
-    const shuffled = [...array];
-    for (let i = shuffled.length - 1; i > 0; i--) {
-      const j = Math.floor(Math.random() * (i + 1));
-      [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
-    }
-    return shuffled;
-  };
-
-  const updateQueueInfo = () => {
-    if (!stats) return;
-    
-    const problemStats = stats.problemStats || {};
-    let dueCount = 0;
-    let newCount = 0;
-    
-    for (let i = 0; i < positions.length; i++) {
-      const position = positions[i];
-      const problemId = `${position.fen}_${position.player_move}_${i}`;
-      const problemStat = problemStats[problemId];
-      
-      if (!problemStat) {
-        newCount++;
-      } else {
-        const masteryLevel = calculateMasteryLevel(problemStat);
-        const daysSinceLastSeen = calculateDaysSince(problemStat.last_attempt);
-        const intervalDays = REPETITION_INTERVALS[masteryLevel] || 0;
-        
-        if (daysSinceLastSeen >= intervalDays || masteryLevel === 0) {
-          dueCount++;
-        }
-      }
-    }
-    
-    setQueueInfo({
-      due: dueCount,
-      new: newCount,
-      total: positions.length
-    });
+    setCurrentIndex(0);
+    initializeSpacedRepetition();
   };
 
   const handlePositionComplete = async (wasCorrect, wasAutoRevealed = false) => {
+    const nextStudied = sessionStats.studied + 1;
+    const nextCorrect = sessionStats.correct + (wasCorrect ? 1 : 0);
+    const nextAutoRevealed = sessionStats.autoRevealed + (wasAutoRevealed ? 1 : 0);
+
     // Update session stats
     setSessionStats(prev => ({
       ...prev,
@@ -281,20 +186,27 @@ function SpacedRepetitionTrainer({ positions }) {
       autoRevealed: prev.autoRevealed + (wasAutoRevealed ? 1 : 0)
     }));
 
-    // Store result in backend DB
+    // Store result in backend DB and refresh queue info from backend
     try {
       if (isBackendAvailable && currentPositions[currentIndex]) {
         const position = currentPositions[currentIndex];
-        const problemId = `${position.fen}_${position.player_move}_${positions.indexOf(position)}`;
-        await apiService.current.recordAttempt(
+        const problemId = getProblemId(position);
+        const updatedStats = await apiService.current.recordAttempt(
           problemId,
           position,
           wasCorrect,
           (attempts[currentIndex] || 1)
         );
+        const updatedQueue = await apiService.current.getSpacedRepetitionQueue(200);
+        const { queueCounts } = buildQueueFromBackend(
+          getFilteredPositions(),
+          updatedStats,
+          updatedQueue
+        );
+        setQueueInfo(queueCounts);
       }
     } catch (err) {
-      // Ignore errors for now
+      console.error('Error recording spaced repetition attempt:', err);
     }
 
     // Reset auto-reveal state for next position
@@ -305,22 +217,12 @@ function SpacedRepetitionTrainer({ positions }) {
       if (currentIndex < currentPositions.length - 1) {
         setCurrentIndex(prev => prev + 1);
       } else {
-        // Session complete - show summary and reload queue
-        const finalStats = {
-          studied: sessionStats.studied + 1,
-          correct: sessionStats.correct + (wasCorrect ? 1 : 0),
-          autoRevealed: sessionStats.autoRevealed + (wasAutoRevealed ? 1 : 0)
-        };
-
-        alert(`Session complete!\n` +
-              `📖 Studied: ${finalStats.studied}\n` +
-              `✅ Correct: ${finalStats.correct}\n` +
-              `🎯 Accuracy: ${Math.round((finalStats.correct / finalStats.studied) * 100)}%\n` +
-              `🔍 Auto-revealed: ${finalStats.autoRevealed}`);
-
-        initializeSpacedRepetition(); // Reload queue
-        setCurrentIndex(0);
-        setSessionStats({ studied: 0, correct: 0, newProblems: 0, reviewProblems: 0, autoRevealed: 0 });
+        // Session complete - show inline summary card
+        setSessionCompleteSummary({
+          studied: nextStudied,
+          correct: nextCorrect,
+          auto_revealed: nextAutoRevealed
+        });
       }
     }, wasAutoRevealed ? 3000 : 1500); // Longer delay for auto-revealed to read solution
   };
@@ -358,6 +260,85 @@ function SpacedRepetitionTrainer({ positions }) {
       <div style={{ textAlign: "center", padding: "50px" }}>
         <h2>Preparing Your Training Session...</h2>
         <div style={{ fontSize: "18px" }}>📚 Calculating spaced repetition schedule...</div>
+      </div>
+    );
+  }
+
+  if (sessionCompleteSummary) {
+    const accuracy = sessionCompleteSummary.studied > 0
+      ? Math.round((sessionCompleteSummary.correct / sessionCompleteSummary.studied) * 100)
+      : 0;
+
+    return (
+      <div style={{ maxWidth: "600px", margin: "40px auto", padding: "20px" }}>
+        <div style={{
+          backgroundColor: "#e8f5e9",
+          border: "1px solid #4caf50",
+          borderRadius: "12px",
+          padding: "30px",
+          textAlign: "center",
+          boxShadow: "0 2px 8px rgba(0, 0, 0, 0.08)"
+        }}>
+          <h2 style={{ margin: "0 0 10px 0", color: "#2e7d32" }}>
+            🎉 Session Complete!
+          </h2>
+          <p style={{ margin: "0 0 24px 0", color: "#555", fontSize: "15px" }}>
+            Great work! Here is a summary of your spaced repetition session.
+          </p>
+
+          <div style={{
+            display: "flex",
+            justifyContent: "space-around",
+            flexWrap: "wrap",
+            gap: "16px",
+            marginBottom: "24px",
+            backgroundColor: "#ffffff",
+            borderRadius: "8px",
+            padding: "16px",
+            border: "1px solid #c8e6c9"
+          }}>
+            <div>
+              <div style={{ fontSize: "26px", fontWeight: "bold", color: "#1976d2" }}>
+                {sessionCompleteSummary.studied}
+              </div>
+              <div style={{ fontSize: "12px", color: "#666" }}>📖 Studied</div>
+            </div>
+            <div>
+              <div style={{ fontSize: "26px", fontWeight: "bold", color: "#2e7d32" }}>
+                {sessionCompleteSummary.correct}
+              </div>
+              <div style={{ fontSize: "12px", color: "#666" }}>✅ Correct</div>
+            </div>
+            <div>
+              <div style={{ fontSize: "26px", fontWeight: "bold", color: "#7b1fa2" }}>
+                {accuracy}%
+              </div>
+              <div style={{ fontSize: "12px", color: "#666" }}>🎯 Accuracy</div>
+            </div>
+            <div>
+              <div style={{ fontSize: "26px", fontWeight: "bold", color: "#f57c00" }}>
+                {sessionCompleteSummary.auto_revealed}
+              </div>
+              <div style={{ fontSize: "12px", color: "#666" }}>🔍 Auto-revealed</div>
+            </div>
+          </div>
+
+          <button
+            onClick={handleStartNextSession}
+            style={{
+              padding: "12px 24px",
+              backgroundColor: "#2e7d32",
+              color: "white",
+              border: "none",
+              borderRadius: "6px",
+              cursor: "pointer",
+              fontSize: "16px",
+              fontWeight: 600
+            }}
+          >
+            🔄 Start Next Session
+          </button>
+        </div>
       </div>
     );
   }
@@ -585,51 +566,6 @@ function SpacedRepetitionTrainer({ positions }) {
         maxAttempts={MAX_ATTEMPTS}
         isSpacedRepetition={true}
       />
-      
-      {/* Introduction to Spaced Repetition */}
-      {showIntroduction && (
-        <div style={{
-          backgroundColor: "#e8f5e9",
-          padding: "15px",
-          borderRadius: "6px",
-          marginBottom: "20px",
-          textAlign: "center",
-          fontSize: "14px",
-          color: "#2e7d32",
-          border: "1px solid #c8e6c9"
-        }}>
-          <h3 style={{ margin: "0 0 10px 0" }}>Welcome to Spaced Repetition Training!</h3>
-          <p style={{ margin: "0 0 10px 0" }}>
-            This method helps you learn and remember chess positions effectively by scheduling reviews
-            based on your performance.
-          </p>
-          <p style={{ margin: "0 0 10px 0" }}>
-            🌟 <strong>New problems</strong> are shown immediately.
-          </p>
-          <p style={{ margin: "0 0 10px 0" }}>
-            🔄 <strong>Review problems</strong> are scheduled at increasing intervals for better retention.
-          </p>
-          <p style={{ margin: "0" }}>
-            Let's get started! Your first position is waiting.
-          </p>
-          
-          <button
-            onClick={() => setShowIntroduction(false)}
-            style={{
-              marginTop: "10px",
-              padding: "10px 20px",
-              backgroundColor: "#1976d2",
-              color: "white",
-              border: "none",
-              borderRadius: "6px",
-              cursor: "pointer",
-              fontSize: "16px"
-            }}
-          >
-            Got it! Start Training
-          </button>
-        </div>
-      )}
     </div>
   );
 }
@@ -734,6 +670,7 @@ function SpacedRepetitionChessboard({
         setSolved={setSolved}
         onIncorrectAttempt={onIncorrectAttempt}
         showSolutionOverride={autoRevealTriggered}
+        recordAttempts={false}
       />
       
       {isSpacedRepetition && (

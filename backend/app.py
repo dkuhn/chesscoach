@@ -1,11 +1,14 @@
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-from datetime import datetime, date
+from datetime import datetime, date, timedelta, timezone
 from typing import Dict, List, Optional
 import sqlite3
 import json
 import os
+import re
+import random
+from pathlib import Path
 
 app = FastAPI(title="Chess Training Statistics API", version="1.0.0")
 
@@ -18,8 +21,10 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Database setup
-DATABASE_PATH = "chess_training.db"
+# Database setup (anchored next to app.py so CWD never splits the DB)
+DATABASE_PATH = str(Path(__file__).resolve().parent / "chess_training.db")
+GAME_ANALYSIS_DIR = Path(__file__).resolve().parent.parent / "game_analysis"
+DATASET_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
 
 def init_database():
     """Initialize the SQLite database with required tables"""
@@ -172,6 +177,12 @@ class StatsResponse(BaseModel):
     category_stats: Dict
     daily_stats: Dict
 
+class ImportPayload(BaseModel):
+    stats: Dict
+    sessions: List[Dict] = []
+    export_date: Optional[str] = None
+    user_id: Optional[str] = None
+
 def get_db_connection():
     """Get database connection"""
     return sqlite3.connect(DATABASE_PATH)
@@ -198,9 +209,10 @@ async def get_stats(user_id: str = "default_user"):
         if not main_stats:
             raise HTTPException(status_code=404, detail="User stats not found")
         
-        # Get problem stats
+        # Get problem stats (snake_case, including spaced repetition metadata)
         cursor.execute("""
-            SELECT problem_id, attempts, solved, first_try_solved
+            SELECT problem_id, attempts, solved, first_try_solved, last_attempt,
+                   mastery_level, consecutive_correct, next_review_date, last_interval_days
             FROM problem_stats WHERE user_id = ?
         """, (user_id,))
         
@@ -209,7 +221,12 @@ async def get_stats(user_id: str = "default_user"):
             problem_stats[row[0]] = {
                 "attempts": row[1],
                 "solved": bool(row[2]),
-                "firstTrySolved": bool(row[3])
+                "first_try_solved": bool(row[3]),
+                "last_attempt": row[4],
+                "mastery_level": row[5] or 0,
+                "consecutive_correct": row[6] or 0,
+                "next_review_date": row[7],
+                "last_interval_days": row[8] or 0
             }
         
         # Get category stats
@@ -305,22 +322,23 @@ async def record_attempt(attempt: TrainingAttempt, user_id: str = "default_user"
         """, (user_id, attempt.problem_id))
         
         cursor.execute("""
-            SELECT attempts, solved, consecutive_correct, mastery_level FROM problem_stats 
+            SELECT attempts, solved, first_try_solved, consecutive_correct, mastery_level FROM problem_stats 
             WHERE user_id = ? AND problem_id = ?
         """, (user_id, attempt.problem_id))
         
         problem_data = cursor.fetchone()
-        attempts, solved, consecutive_correct, mastery_level = problem_data
+        attempts, solved, existing_first_try_solved, consecutive_correct, mastery_level = problem_data
         
         attempts += 1
         new_solved = solved or attempt.is_correct
-        first_try_solved = attempt.is_correct and attempts == 1
+        solved_on_this_first_try = attempt.is_correct and attempts == 1
+        first_try_solved = bool(existing_first_try_solved) or solved_on_this_first_try
         
         # Update consecutive correct and mastery level for spaced repetition
         if attempt.is_correct:
             consecutive_correct += 1
             # Increase mastery level based on performance
-            if first_try_solved:
+            if solved_on_this_first_try:
                 mastery_level = min(8, mastery_level + 2)  # Bonus for first try
             else:
                 mastery_level = min(8, mastery_level + 1)
@@ -435,12 +453,12 @@ async def get_sessions(user_id: str = "default_user", limit: int = 100):
         sessions = []
         for row in cursor.fetchall():
             sessions.append({
-                "id": row[0],
-                "startTime": row[1],
-                "endTime": row[2],
-                "totalAttempts": row[3],
-                "correctAnswers": row[4],
-                "completedProblems": row[5],
+                "session_id": row[0],
+                "start_time": row[1],
+                "end_time": row[2],
+                "total_attempts": row[3],
+                "correct_answers": row[4],
+                "completed_problems": row[5],
                 "problems": json.loads(row[6]) if row[6] else []
             })
         
@@ -480,6 +498,84 @@ async def reset_stats(user_id: str = "default_user"):
     finally:
         conn.close()
 
+@app.get("/api/datasets")
+async def list_datasets():
+    """List available game analysis datasets from game_analysis/"""
+    if not GAME_ANALYSIS_DIR.is_dir():
+        return {"datasets": []}
+
+    datasets = []
+    for file_path in sorted(GAME_ANALYSIS_DIR.glob("*_analysis.json"), key=lambda p: p.name):
+        if not file_path.is_file():
+            continue
+        try:
+            with file_path.open("r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, list):
+                continue
+        except (OSError, json.JSONDecodeError):
+            continue
+
+        blunders = sum(
+            1 for p in data
+            if isinstance(p, dict) and str(p.get("error_type", "")).lower() == "blunder"
+        )
+        mistakes = sum(
+            1 for p in data
+            if isinstance(p, dict) and str(p.get("error_type", "")).lower() == "mistake"
+        )
+        has_v2_fields = any(
+            isinstance(p, dict) and "fen_before" in p
+            for p in data
+        )
+        modified_at = datetime.fromtimestamp(
+            file_path.stat().st_mtime, tz=timezone.utc
+        ).isoformat()
+
+        datasets.append({
+            "id": file_path.stem,
+            "filename": file_path.name,
+            "position_count": len(data),
+            "blunders": blunders,
+            "mistakes": mistakes,
+            "has_v2_fields": has_v2_fields,
+            "modified_at": modified_at,
+        })
+
+    return {"datasets": datasets}
+
+@app.get("/api/datasets/{dataset_id}")
+async def get_dataset(dataset_id: str):
+    """Serve a specific game analysis dataset by ID"""
+    if (
+        "/" in dataset_id
+        or "\\" in dataset_id
+        or ".." in dataset_id
+        or not DATASET_ID_PATTERN.fullmatch(dataset_id)
+    ):
+        raise HTTPException(status_code=400, detail="Invalid dataset_id")
+
+    base_dir = GAME_ANALYSIS_DIR.resolve()
+    target_path = (base_dir / f"{dataset_id}.json").resolve()
+    try:
+        target_path.relative_to(base_dir)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid dataset_id")
+
+    if not target_path.is_file():
+        raise HTTPException(status_code=404, detail="Dataset not found")
+
+    try:
+        with target_path.open("r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, json.JSONDecodeError) as e:
+        raise HTTPException(status_code=500, detail=f"Failed to read dataset: {str(e)}")
+
+    if not isinstance(data, list):
+        raise HTTPException(status_code=500, detail="Dataset file does not contain a JSON array")
+
+    return data
+
 @app.get("/api/export")
 async def export_data(user_id: str = "default_user"):
     """Export all user data"""
@@ -487,11 +583,158 @@ async def export_data(user_id: str = "default_user"):
     sessions = await get_sessions(user_id)
     
     return {
-        "stats": stats.dict(),
+        "stats": stats.model_dump() if hasattr(stats, "model_dump") else stats.dict(),
         "sessions": sessions,
-        "exportDate": datetime.now().isoformat(),
-        "userId": user_id
+        "export_date": datetime.now().isoformat(),
+        "user_id": user_id
     }
+
+@app.post("/api/import")
+async def import_data(payload: ImportPayload, user_id: str = "default_user"):
+    """Import exported training statistics and sessions for a user in a single transaction"""
+    target_user_id = user_id if user_id != "default_user" else (payload.user_id or "default_user")
+    stats = payload.stats or {}
+    sessions = payload.sessions or []
+
+    conn = get_db_connection()
+    cursor = conn.cursor()
+
+    try:
+        conn.execute("BEGIN")
+
+        now_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        total_problems = int(stats.get("total_problems", 0) or 0)
+        total_correct = int(stats.get("total_correct", 0) or 0)
+        total_attempts = int(stats.get("total_attempts", 0) or 0)
+        success_rate = float(stats.get("success_rate", 0.0) or 0.0)
+        current_streak = int(stats.get("streak", stats.get("current_streak", 0)) or 0)
+        best_streak = int(stats.get("best_streak", 0) or 0)
+        last_update = stats.get("last_update") or now_ts
+
+        # Reset existing user data
+        for table in [
+            "training_stats",
+            "problem_stats",
+            "category_stats",
+            "daily_stats",
+            "training_sessions",
+        ]:
+            cursor.execute(f"DELETE FROM {table} WHERE user_id = ?", (target_user_id,))
+
+        # Insert main training_stats
+        cursor.execute("""
+            INSERT INTO training_stats
+            (user_id, total_problems, total_correct, total_attempts,
+             success_rate, current_streak, best_streak, last_update)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            target_user_id,
+            total_problems,
+            total_correct,
+            total_attempts,
+            success_rate,
+            current_streak,
+            best_streak,
+            last_update,
+        ))
+
+        # Insert problem_stats
+        problem_stats = stats.get("problem_stats") or {}
+        imported_problems = 0
+        for problem_id, pdata in problem_stats.items():
+            if not isinstance(pdata, dict):
+                continue
+            cursor.execute("""
+                INSERT INTO problem_stats
+                (user_id, problem_id, attempts, solved, first_try_solved, last_attempt,
+                 mastery_level, consecutive_correct, next_review_date, last_interval_days)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                target_user_id,
+                str(problem_id),
+                int(pdata.get("attempts", 0) or 0),
+                bool(pdata.get("solved", False)),
+                bool(pdata.get("first_try_solved", False)),
+                pdata.get("last_attempt") or now_ts,
+                int(pdata.get("mastery_level", 0) or 0),
+                int(pdata.get("consecutive_correct", 0) or 0),
+                pdata.get("next_review_date"),
+                int(pdata.get("last_interval_days", 0) or 0),
+            ))
+            imported_problems += 1
+
+        # Insert category_stats
+        category_stats = stats.get("category_stats") or {}
+        for category_type, values in category_stats.items():
+            if not isinstance(values, dict):
+                continue
+            for category_value, cdata in values.items():
+                if not isinstance(cdata, dict):
+                    continue
+                cursor.execute("""
+                    INSERT INTO category_stats
+                    (user_id, category_type, category_value, total, correct, attempts)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                """, (
+                    target_user_id,
+                    str(category_type),
+                    str(category_value),
+                    int(cdata.get("total", 0) or 0),
+                    int(cdata.get("correct", 0) or 0),
+                    int(cdata.get("attempts", 0) or 0),
+                ))
+
+        # Insert daily_stats
+        daily_stats = stats.get("daily_stats") or {}
+        for day_str, ddata in daily_stats.items():
+            if not isinstance(ddata, dict):
+                continue
+            cursor.execute("""
+                INSERT INTO daily_stats
+                (user_id, date, problems, correct, attempts)
+                VALUES (?, ?, ?, ?, ?)
+            """, (
+                target_user_id,
+                str(day_str),
+                int(ddata.get("problems", 0) or 0),
+                int(ddata.get("correct", 0) or 0),
+                int(ddata.get("attempts", 0) or 0),
+            ))
+
+        # Insert training_sessions
+        imported_sessions = 0
+        for sdata in sessions:
+            if not isinstance(sdata, dict):
+                continue
+            cursor.execute("""
+                INSERT INTO training_sessions
+                (user_id, session_id, start_time, end_time, total_attempts,
+                 correct_answers, completed_problems, problems_data)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                target_user_id,
+                str(sdata.get("session_id", "")),
+                sdata.get("start_time") or now_ts,
+                sdata.get("end_time"),
+                int(sdata.get("total_attempts", 0) or 0),
+                int(sdata.get("correct_answers", 0) or 0),
+                int(sdata.get("completed_problems", 0) or 0),
+                json.dumps(sdata.get("problems", [])),
+            ))
+            imported_sessions += 1
+
+        conn.commit()
+        return {
+            "message": "Data imported successfully",
+            "imported_problems": imported_problems,
+            "imported_sessions": imported_sessions,
+        }
+
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=f"Import failed: {str(e)}")
+    finally:
+        conn.close()
 
 @app.get("/api/spaced-repetition/queue")
 async def get_spaced_repetition_queue(user_id: str = "default_user", max_problems: int = 50):
@@ -510,15 +753,23 @@ async def get_spaced_repetition_queue(user_id: str = "default_user", max_problem
             ORDER BY next_review_date ASC NULLS FIRST, last_attempt ASC
         """, (user_id,))
         
+        today = date.today()
         problem_stats = []
         for row in cursor.fetchall():
             (problem_id, attempts, solved, first_try_solved, last_attempt, 
              mastery_level, consecutive_correct, next_review_date, last_interval_days, days_since) = row
             
+            attempts = attempts or 0
+            mastery_level = mastery_level or 0
+            consecutive_correct = consecutive_correct or 0
+            last_interval_days = last_interval_days or 0
+            
             # Check if due for review
-            from datetime import datetime, date
-            today = date.today()
-            review_date = datetime.strptime(next_review_date, '%Y-%m-%d').date() if next_review_date else today
+            review_date = (
+                datetime.strptime(str(next_review_date)[:10], "%Y-%m-%d").date()
+                if next_review_date
+                else today
+            )
             is_due = review_date <= today or mastery_level == 0
             
             # Calculate priority for sorting
@@ -541,7 +792,6 @@ async def get_spaced_repetition_queue(user_id: str = "default_user", max_problem
             priority -= mastery_level * 10
             
             # Add some randomness to avoid monotony
-            import random
             priority += random.randint(-5, 5)
             
             problem_stats.append({
@@ -551,10 +801,10 @@ async def get_spaced_repetition_queue(user_id: str = "default_user", max_problem
                 "first_try_solved": bool(first_try_solved),
                 "last_attempt": last_attempt,
                 "days_since_last_attempt": days_since or 0,
-                "mastery_level": mastery_level or 0,
-                "consecutive_correct": consecutive_correct or 0,
+                "mastery_level": mastery_level,
+                "consecutive_correct": consecutive_correct,
                 "next_review_date": next_review_date,
-                "last_interval_days": last_interval_days or 0,
+                "last_interval_days": last_interval_days,
                 "is_due": is_due,
                 "priority": priority,
                 "days_overdue": max(0, (today - review_date).days) if next_review_date else 0
@@ -564,12 +814,13 @@ async def get_spaced_repetition_queue(user_id: str = "default_user", max_problem
         problem_stats.sort(key=lambda x: x["priority"], reverse=True)
         
         # Filter to due problems and limit
-        due_problems = [p for p in problem_stats if p["is_due"]][:max_problems]
+        all_due = [p for p in problem_stats if p["is_due"]]
+        due_problems = all_due[:max(0, max_problems)]
         
         return {
             "due_problems": due_problems,
             "total_problems": len(problem_stats),
-            "due_count": len([p for p in problem_stats if p["is_due"]]),
+            "due_count": len(all_due),
             "mastered_count": len([p for p in problem_stats if p["mastery_level"] >= 5]),
             "new_problems": len([p for p in problem_stats if p["mastery_level"] == 0])
         }
